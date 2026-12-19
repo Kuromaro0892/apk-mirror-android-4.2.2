@@ -26,6 +26,9 @@ object Prefs {
     fun sendTouch(c: Context) = sp(c).getBoolean("send_touch", true)
     fun setSendTouch(c: Context, v: Boolean) = sp(c).edit().putBoolean("send_touch", v).apply()
 
+    fun sendPen(c: Context) = sp(c).getBoolean("send_pen", true)
+    fun setSendPen(c: Context, v: Boolean) = sp(c).edit().putBoolean("send_pen", v).apply()
+
     fun showMenu(c: Context) = sp(c).getBoolean("show_menu", true)
     fun setShowMenu(c: Context, v: Boolean) = sp(c).edit().putBoolean("show_menu", v).apply()
 

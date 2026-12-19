@@ -60,6 +60,8 @@ class SettingsActivity : Activity() {
         section("Entrada")
         switchRow("Enviar toques a la PC", "Tocar el celular mueve el mouse y hace clic",
             Prefs.sendTouch(this)) { Prefs.setSendTouch(this, it) }
+        switchRow("Enviar el lápiz a la PC", "Presión, inclinación y botón (Windows 10 versión 1809 o superior)",
+            Prefs.sendPen(this)) { Prefs.setSendPen(this, it) }
         switchRow("Mostrar botón de menú", "Botón flotante con acciones rápidas mientras se ve la PC",
             Prefs.showMenu(this)) { Prefs.setShowMenu(this, it) }
         divider()

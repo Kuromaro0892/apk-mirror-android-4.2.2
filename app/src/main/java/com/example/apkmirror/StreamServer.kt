@@ -1,12 +1,14 @@
 package com.example.mirrorapk
 
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Rect
 import android.media.AudioFormat
 import android.media.AudioTrack
-import android.media.MediaCodec
-import android.media.MediaFormat
 import android.os.Build
 import android.util.Log
-import android.view.Surface
+import android.view.SurfaceHolder
 import java.io.DataInputStream
 import java.io.IOException
 import java.io.OutputStream
@@ -22,8 +24,8 @@ import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
 /**
- * Escucha en el puerto 7777, recibe video H.264 y audio de la PC,
- * decodifica el video sobre una Surface y envia los toques a la PC.
+ * Escucha en el puerto 7777, recibe el video (tiles comprimidos con LZ4) y el audio de la PC,
+ * dibuja el video en la pantalla y envia los toques y el lapiz a la PC.
  */
 class StreamServer(private val cb: Callbacks) {
 
@@ -45,14 +47,18 @@ class StreamServer(private val cb: Callbacks) {
     private val sendLock = Any()
     private val sender = Executors.newSingleThreadExecutor()
 
-    // Estado del decodificador (protegido por `lock`)
+    // Estado del video (protegido por `lock`)
     private val lock = Any()
-    private var surface: Surface? = null
-    private var config: ByteArray? = null
-    private var vw = 0
-    private var vh = 0
-    @Volatile private var decoder: MediaCodec? = null
-    private var waitKey = true
+    private var holder: SurfaceHolder? = null
+    private var assembler: FrameAssembler? = null
+    private var bitmap: Bitmap? = null
+    private var fbBuffer: ByteBuffer? = null
+    private var dirty = false
+    @Volatile private var firstDrawn = false
+    private val renderSignal = ArrayBlockingQueue<Any>(1)
+    private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val dst = Rect()
+    private var frameBuf = ByteArray(256 * 1024)     // buffer reutilizable para los mensajes de video
 
     private val audioQueue = ArrayBlockingQueue<ByteArray>(64)
 
@@ -60,6 +66,7 @@ class StreamServer(private val cb: Callbacks) {
         thread(name = "sb-accept", isDaemon = true) { acceptLoop() }
         thread(name = "sb-audio", isDaemon = true) { audioLoop() }
         thread(name = "sb-discovery", isDaemon = true) { discoveryLoop() }
+        thread(name = "sb-render", isDaemon = true) { renderLoop() }
     }
 
     fun stop() {
@@ -72,18 +79,35 @@ class StreamServer(private val cb: Callbacks) {
 
     fun disconnectClient() = closeClient()
 
-    fun setSurface(s: Surface?) {
+    /** La pantalla (SurfaceView) esta lista o dejo de estarlo. */
+    fun setHolder(h: SurfaceHolder?) {
         synchronized(lock) {
-            surface = s
-            if (s == null) stopDecoderLocked() else ensureDecoderLocked()
+            holder = h
+            dirty = true                        // volver a dibujar el ultimo cuadro en la superficie nueva
         }
+        signalRender()
     }
+
+    private fun signalRender() { renderSignal.offer(this) }
 
     /** action: 0 down, 1 move, 2 up. x e y normalizados 0..1. */
     fun sendTouch(action: Int, x: Float, y: Float) {
         val msg = ByteBuffer.allocate(5 + 9)
             .put(Protocol.T_TOUCH.toByte()).putInt(9)
             .put(action.toByte()).putFloat(x).putFloat(y).array()
+        enqueue(msg)
+    }
+
+    /** Lapiz: action 0 down, 1 move, 2 up, 3 hover, 4 salio del rango. Presion 0..1, inclinacion en grados. */
+    fun sendPen(action: Int, flags: Int, x: Float, y: Float, pressure: Float, tiltX: Float, tiltY: Float) {
+        val msg = ByteBuffer.allocate(5 + 22)
+            .put(Protocol.T_PEN.toByte()).putInt(22)
+            .put(action.toByte()).put(flags.toByte())
+            .putFloat(x).putFloat(y).putFloat(pressure).putFloat(tiltX).putFloat(tiltY).array()
+        enqueue(msg)
+    }
+
+    private fun enqueue(msg: ByteArray) {
         try {
             sender.execute {
                 val o = out ?: return@execute
@@ -136,10 +160,12 @@ class StreamServer(private val cb: Callbacks) {
         if (s != null) {
             try { s.close() } catch (_: IOException) {}
             synchronized(lock) {
-                stopDecoderLocked()
-                config = null
-                waitKey = true
+                assembler = null
+                bitmap = null
+                fbBuffer = null
+                dirty = false
             }
+            firstDrawn = false
             cb.onClientChanged(false)
         }
     }
@@ -151,6 +177,12 @@ class StreamServer(private val cb: Callbacks) {
                 val type = input.readUnsignedByte()
                 val len = input.readInt()
                 if (len < 0 || len > Protocol.MAX_PAYLOAD) break
+                if (type == Protocol.T_FRAME) {              // camino rapido: sin crear un arreglo por mensaje
+                    if (frameBuf.size < len) frameBuf = ByteArray(len)
+                    input.readFully(frameBuf, 0, len)
+                    if (!onFrame(frameBuf, len)) break
+                    continue
+                }
                 val p = ByteArray(len)
                 input.readFully(p)
                 when (type) {
@@ -158,14 +190,10 @@ class StreamServer(private val cb: Callbacks) {
                         val bb = ByteBuffer.wrap(p)
                         val w = bb.short.toInt() and 0xFFFF
                         val h = bb.short.toInt() and 0xFFFF
-                        synchronized(lock) { vw = w; vh = h }
-                        cb.onVideoSize(w, h)
+                        val pix = if (len >= 6) bb.get().toInt() and 0xFF else Protocol.PIX_RGB565
+                        val tile = if (len >= 6) bb.get().toInt() and 0xFF else 64
+                        if (!onHello(w, h, pix, tile)) break
                     }
-                    Protocol.T_CONFIG -> synchronized(lock) {
-                        config = p
-                        ensureDecoderLocked()
-                    }
-                    Protocol.T_VIDEO -> if (len > 1) onVideo(p)
                     Protocol.T_AUDIO -> if (!audioQueue.offer(p)) {
                         audioQueue.poll()          // baja latencia: descartar lo mas viejo
                         audioQueue.offer(p)
@@ -201,102 +229,85 @@ class StreamServer(private val cb: Callbacks) {
 
     // ---------------- video ----------------
 
-    private fun onVideo(p: ByteArray) {
-        val key = (p[0].toInt() and 1) != 0
-        synchronized(lock) {
-            if (decoder == null) ensureDecoderLocked()
-            val d = decoder ?: return
-            if (waitKey && !key) return
+    /** La PC anuncia el tamano y el formato del video. false = no se puede mostrar, cerrar. */
+    private fun onHello(w: Int, h: Int, pix: Int, tile: Int): Boolean {
+        val bpp = if (pix == Protocol.PIX_RGBA8888) 4 else 2
+        try {
+            val a = FrameAssembler(w, h, bpp, tile)
+            val bmp = Bitmap.createBitmap(w, h, if (bpp == 4) Bitmap.Config.ARGB_8888 else Bitmap.Config.RGB_565)
+            bmp.setHasAlpha(false)                           // los pixeles de la PC son opacos
+            synchronized(lock) {
+                assembler = a
+                bitmap = bmp
+                fbBuffer = ByteBuffer.wrap(a.fb)
+                dirty = false
+            }
+        } catch (e: Throwable) {                             // incluye falta de memoria
+            Log.e(TAG, "no se pudo preparar el video ${w}x$h", e)
+            cb.onStatus("ERROR: no se pudo preparar el video ${w}x$h (${e.javaClass.simpleName}). " +
+                "Baja la resolucion o usa color de 16 bits en la PC.")
+            return false
+        }
+        cb.onVideoSize(w, h)
+        return true
+    }
+
+    /** Un mensaje de video (tiles LZ4). false = datos invalidos, cerrar la conexion. */
+    private fun onFrame(p: ByteArray, len: Int): Boolean {
+        val result = synchronized(lock) {
+            val a = assembler
+            val res = if (a == null) FrameAssembler.PARTIAL else a.apply(p, len)   // sin HELLO aun: ignorar
+            if (res == FrameAssembler.FRAME_DONE) dirty = true
+            res
+        }
+        if (result == FrameAssembler.ERROR) {
+            Log.e(TAG, "mensaje de video invalido")
+            return false
+        }
+        if (result == FrameAssembler.FRAME_DONE) signalRender()
+        return true
+    }
+
+    /** Hilo que copia el ultimo cuadro a un Bitmap y lo dibuja; si llegan varios, dibuja solo el ultimo. */
+    private fun renderLoop() {
+        while (!stopped) {
             try {
-                val idx = d.dequeueInputBuffer(5_000)
-                if (idx < 0) { waitKey = true; return }   // decodificador saturado: esperar keyframe
-                val buf = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                    d.getInputBuffer(idx)
-                } else {
-                    @Suppress("DEPRECATION")
-                    d.inputBuffers[idx]
-                } ?: return
-                buf.clear()
-                buf.put(p, 1, p.size - 1)
-                d.queueInputBuffer(idx, 0, p.size - 1, System.nanoTime() / 1000, 0)
-                waitKey = false
-            } catch (e: Exception) {
-                stopDecoderLocked()
+                renderSignal.poll(250, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                return
             }
-        }
-    }
-
-    private fun ensureDecoderLocked() {
-        if (decoder != null) return
-        val s = surface
-        val cfg = config
-        if (s == null || !s.isValid || cfg == null || vw <= 0 || vh <= 0) return
-        try {
-            val fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, vw, vh)
-            val (sps, pps) = splitConfig(cfg)
-            if (sps != null && pps != null) {
-                fmt.setByteBuffer("csd-0", ByteBuffer.wrap(sps))
-                fmt.setByteBuffer("csd-1", ByteBuffer.wrap(pps))
-            } else {
-                fmt.setByteBuffer("csd-0", ByteBuffer.wrap(cfg))
-            }
-            if (Build.VERSION.SDK_INT >= 30) fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-            val c = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-            c.configure(fmt, s, null, 0)
-            c.start()
-            decoder = c
-            waitKey = true
-            thread(name = "sb-decoder-out", isDaemon = true) { outputLoop(c) }
-        } catch (e: Exception) {
-            Log.e(TAG, "no se pudo iniciar el decodificador", e)
-            cb.onStatus("ERROR de decodificador: ${e.javaClass.simpleName}: ${e.message}")
-            decoder = null
-        }
-    }
-
-    private fun stopDecoderLocked() {
-        val d = decoder ?: return
-        decoder = null
-        try { d.stop() } catch (_: Exception) {}
-        try { d.release() } catch (_: Exception) {}
-    }
-
-    private fun outputLoop(c: MediaCodec) {
-        val info = MediaCodec.BufferInfo()
-        var first = true
-        try {
-            while (!stopped && decoder === c) {
-                val i = c.dequeueOutputBuffer(info, 10_000)
-                if (i >= 0) {
-                    c.releaseOutputBuffer(i, true)           // true = dibujar en la Surface
-                    if (first) { first = false; cb.onFirstFrame() }
+            var bmp: Bitmap? = null
+            var h: SurfaceHolder? = null
+            synchronized(lock) {
+                val b = bitmap
+                val buf = fbBuffer
+                if (dirty && b != null && buf != null && holder != null) {
+                    dirty = false
+                    buf.rewind()
+                    b.copyPixelsFromBuffer(buf)
+                    bmp = b
+                    h = holder
                 }
             }
-        } catch (_: Exception) {
-            // el decodificador se detuvo
+            val bm = bmp ?: continue
+            val hd = h ?: continue
+            var c: Canvas? = null
+            try {
+                c = hd.lockCanvas()
+                if (c != null) {
+                    dst.set(0, 0, c.width, c.height)
+                    c.drawBitmap(bm, null, dst, paint)
+                }
+            } catch (_: Exception) {
+                // la superficie se destruyo mientras se dibujaba
+            } finally {
+                if (c != null) try { hd.unlockCanvasAndPost(c) } catch (_: Exception) {}
+            }
+            if (c != null && !firstDrawn) {
+                firstDrawn = true
+                cb.onFirstFrame()
+            }
         }
-    }
-
-    /** Separa SPS (NAL tipo 7) y PPS (tipo 8) de un bloque Annex-B; cada uno conserva su start code. */
-    private fun splitConfig(d: ByteArray): Pair<ByteArray?, ByteArray?> {
-        val starts = ArrayList<Int>()
-        var i = 0
-        while (i + 3 <= d.size) {
-            if (d[i].toInt() == 0 && d[i + 1].toInt() == 0 && d[i + 2].toInt() == 1) {
-                starts.add(i); i += 3
-            } else i++
-        }
-        var sps: ByteArray? = null
-        var pps: ByteArray? = null
-        for ((k, st) in starts.withIndex()) {
-            var end = if (k + 1 < starts.size) starts[k + 1] else d.size
-            while (end > st + 3 && d[end - 1].toInt() == 0) end--
-            if (st + 3 >= end) continue
-            val type = d[st + 3].toInt() and 0x1F
-            val nal = byteArrayOf(0, 0, 0, 1) + d.copyOfRange(st + 3, end)
-            if (type == 7) sps = nal else if (type == 8) pps = nal
-        }
-        return Pair(sps, pps)
     }
 
     // ---------------- audio de la PC ----------------

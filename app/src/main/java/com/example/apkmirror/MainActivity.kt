@@ -72,6 +72,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, StreamServer.Callbacks 
         surfaceView = SurfaceView(this).apply {
             holder.addCallback(this@MainActivity)
             setOnTouchListener { v, e -> onTouch(v, e) }
+            setOnHoverListener { v, e -> onHover(v, e) }       // lapiz flotando sobre la pantalla
         }
         root.addView(surfaceView, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT, Gravity.CENTER))
@@ -317,24 +318,84 @@ class MainActivity : Activity(), SurfaceHolder.Callback, StreamServer.Callbacks 
         }
     }
 
+    private var lastPenMs = 0L
+
+    private fun isPen(e: MotionEvent): Boolean {
+        val t = e.getToolType(0)
+        return t == MotionEvent.TOOL_TYPE_STYLUS || t == MotionEvent.TOOL_TYPE_ERASER
+    }
+
+    private fun penFlags(e: MotionEvent): Int {
+        var f = 0
+        // 2 = BUTTON_SECONDARY (boton lateral de lapices como el S Pen), 32 = BUTTON_STYLUS_PRIMARY (Android 6+)
+        if ((e.buttonState and (2 or 32)) != 0) f = f or Protocol.PEN_FLAG_BARREL
+        if (e.getToolType(0) == MotionEvent.TOOL_TYPE_ERASER) f = f or Protocol.PEN_FLAG_ERASER
+        return f
+    }
+
+    private fun sendPenPoint(v: View, action: Int, e: MotionEvent, x: Float, y: Float, pressure: Float) {
+        // La inclinacion solo la dan algunos lapices: AXIS_TILT = angulo desde la vertical, orientation = hacia donde.
+        val tilt = e.getAxisValue(MotionEvent.AXIS_TILT).toDouble()
+        val dir = e.orientation.toDouble()
+        val tiltX = Math.toDegrees(Math.atan(Math.tan(tilt) * Math.sin(dir))).toFloat()
+        val tiltY = Math.toDegrees(Math.atan(Math.tan(tilt) * -Math.cos(dir))).toFloat()
+        server.sendPen(
+            action, penFlags(e),
+            (x / v.width).coerceIn(0f, 1f), (y / v.height).coerceIn(0f, 1f),
+            pressure.coerceIn(0f, 1f), tiltX, tiltY
+        )
+    }
+
+    private fun onPen(v: View, e: MotionEvent) {
+        lastPenMs = System.currentTimeMillis()
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> sendPenPoint(v, Protocol.PEN_DOWN, e, e.x, e.y, e.pressure)
+            MotionEvent.ACTION_MOVE -> {
+                // los puntos intermedios que Android agrupa en un evento: trazos mas suaves
+                for (i in 0 until e.historySize) {
+                    sendPenPoint(v, Protocol.PEN_MOVE, e, e.getHistoricalX(i), e.getHistoricalY(i), e.getHistoricalPressure(i))
+                }
+                sendPenPoint(v, Protocol.PEN_MOVE, e, e.x, e.y, e.pressure)
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> sendPenPoint(v, Protocol.PEN_UP, e, e.x, e.y, 0f)
+        }
+    }
+
+    private fun onHover(v: View, e: MotionEvent): Boolean {
+        if (!isPen(e) || !Prefs.sendPen(this) || v.width <= 0 || v.height <= 0) return false
+        lastPenMs = System.currentTimeMillis()
+        when (e.actionMasked) {
+            MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE ->
+                sendPenPoint(v, Protocol.PEN_HOVER, e, e.x, e.y, 0f)
+            MotionEvent.ACTION_HOVER_EXIT -> sendPenPoint(v, Protocol.PEN_LEAVE, e, e.x, e.y, 0f)
+        }
+        return true
+    }
+
     private fun onTouch(v: View, e: MotionEvent): Boolean {
+        if (v.width <= 0 || v.height <= 0) return true
+        if (isPen(e) && Prefs.sendPen(this)) {
+            onPen(v, e)
+            return true
+        }
         if (!Prefs.sendTouch(this)) return true
+        // mientras se usa el lapiz se ignora la palma de la mano
+        if (!isPen(e) && System.currentTimeMillis() - lastPenMs < 400) return true
         val action = when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> 0
             MotionEvent.ACTION_MOVE -> 1
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> 2
             else -> return true
         }
-        if (v.width <= 0 || v.height <= 0) return true
         server.sendTouch(action, (e.x / v.width).coerceIn(0f, 1f), (e.y / v.height).coerceIn(0f, 1f))
         return true
     }
 
     // ------------------------------------------------------------ Surface
-    override fun surfaceCreated(holder: SurfaceHolder) = server.setSurface(holder.surface)
+    override fun surfaceCreated(holder: SurfaceHolder) = server.setHolder(holder)
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) =
-        server.setSurface(holder.surface)
-    override fun surfaceDestroyed(holder: SurfaceHolder) = server.setSurface(null)
+        server.setHolder(holder)
+    override fun surfaceDestroyed(holder: SurfaceHolder) = server.setHolder(null)
 
     // ------------------------------------------------------------ callbacks de red (hilo de red)
     override fun onVideoSize(w: Int, h: Int) {
