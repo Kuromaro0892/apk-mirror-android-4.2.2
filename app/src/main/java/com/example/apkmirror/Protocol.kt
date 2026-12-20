@@ -18,6 +18,8 @@ object Protocol {
     const val DISCOVERY_PORT = 7778   // UDP: la PC pregunta, el telefono responde
 
     const val T_HELLO = 0x01
+    const val T_CONFIG = 0x02
+    const val T_VIDEO = 0x03
     const val T_FRAME = 0x04
     const val T_TOUCH = 0x10
     const val T_PEN = 0x12
